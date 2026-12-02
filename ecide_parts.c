@@ -64,9 +64,26 @@
 #include "ecide_parts.h"
 
 
-static unsigned int     sector_from_cyl(drive_info_t *di, unsigned int cyl)
+/* Limit both media addresses and the signed sector fields in struct part. */
+static unsigned int sector_limit(drive_info_t *di)
 {
-        return di->sec_per_track*di->heads*cyl;
+        unsigned int limit = di->lba_supported ? 0x10000000U : 0x7fffffffU;
+        return di->total_sectors < limit ? di->total_sectors : limit;
+}
+
+static int sector_from_cyl(drive_info_t *di, unsigned int cyl,
+                           unsigned int limit, unsigned int *sector)
+{
+        unsigned int per_cyl;
+
+        if (!di->heads || !di->sec_per_track ||
+            di->sec_per_track > 0x7fffffffU / di->heads)
+                return 0;
+        per_cyl = di->sec_per_track * di->heads;
+        if (cyl > limit / per_cyl)
+                return 0;
+        *sector = cyl * per_cyl;
+        return 1;
 }
 
 /* From NetBSD: */
@@ -101,12 +118,16 @@ static int      ide_probe_adfs_parts(ide_host_t *ih, unsigned int drive,
         int p;
         struct filecore_bootblock *bb;
         struct riscix_ide_partition_table *rpt;
+        drive_info_t *di = &ih->drives[drive];
+        unsigned int limit = sector_limit(di);
         unsigned int rix_pt_cyl, rix_pt_sector;
 
         if (out_next_sector_offset != NULL) {
                 *out_next_sector_offset = 0;
         }
 
+        if (sector_offset >= limit || FILECORE_BOOT_SECTOR >= limit - sector_offset)
+                return 1;
         r = ide_read_one(ih, drive, FILECORE_BOOT_SECTOR + sector_offset, scratch);
         if (r) {
                 DBG("ide_probe_adfs_parts(ecide%d:%d): can't read part table\n",
@@ -132,8 +153,10 @@ static int      ide_probe_adfs_parts(ide_host_t *ih, unsigned int drive,
          * there's no partition table, just a bunch of concatenated ADFS
          * filesystems)
          */
-        if (out_next_sector_offset != NULL) {
-                *out_next_sector_offset = sector_offset + (bb->disc_size >> bb->log2secsize);
+        if (out_next_sector_offset != NULL && bb->log2secsize < 32) {
+                unsigned int length = bb->disc_size >> bb->log2secsize;
+                if (length && length < limit - sector_offset)
+                        *out_next_sector_offset = sector_offset + length;
         }
 
         /* 3.  Check for RISCiX partition table */
@@ -148,7 +171,10 @@ static int      ide_probe_adfs_parts(ide_host_t *ih, unsigned int drive,
                 return 1;
         }
         rix_pt_cyl /= 2; /* specified as though 256B sectors, but we have 512B! */
-        rix_pt_sector = sector_offset + sector_from_cyl(&ih->drives[drive], rix_pt_cyl);
+        if (!sector_from_cyl(di, rix_pt_cyl, limit - sector_offset - 1,
+                             &rix_pt_sector))
+                return 1;
+        rix_pt_sector += sector_offset;
         printf("ecide%d:%d Found RISCiX partition table at cyl %d (abs sector %d)\n",
                ih->card_num, drive, rix_pt_cyl, rix_pt_sector);
 
@@ -185,6 +211,7 @@ static int      ide_probe_adfs_parts(ide_host_t *ih, unsigned int drive,
                 ih->drives[drive].d_part[p].p_size = 0;         /* Default not present */
 
                 if (rpt->partitions[p].rp_type) {
+                        unsigned int start, size;
                         /* We store the partitions in units of sector (not CHS faff)
                          * to make the runtime partition maths easier.  The RISCiX partition
                          * table stores them in units of (drive) cylinders; convert.
@@ -200,10 +227,17 @@ static int      ide_probe_adfs_parts(ide_host_t *ih, unsigned int drive,
                                 continue;
                         }
 
-                        ih->drives[drive].d_part[p].p_start = sector_offset +
-                                sector_from_cyl(&ih->drives[drive], rpt->partitions[p].rp_start/2);
-                        ih->drives[drive].d_part[p].p_size = sector_from_cyl(&ih->drives[drive],
-                                                                             rpt->partitions[p].rp_length/2);
+                        if (!sector_from_cyl(di, rpt->partitions[p].rp_start/2,
+                                             limit - sector_offset - 1, &start) ||
+                            !sector_from_cyl(di, rpt->partitions[p].rp_length/2,
+                                             limit - sector_offset - start, &size) ||
+                            !size) {
+                                printf("ecide%d:%d Ignoring out-of-range partition %d\n",
+                                       ih->card_num, drive, p);
+                                continue;
+                        }
+                        di->d_part[p].p_start = sector_offset + start;
+                        di->d_part[p].p_size = size;
                         ih->drives[drive].d_part[p].p_rdonly = 0;       /* FIXME: get this from type? */
                 }
         }
@@ -244,6 +278,8 @@ static int      ide_probe_zidefs_parts(ide_host_t *ih, unsigned int drive, u8 *s
                 if (zpt.pt[i].dr_start != 0xffffffff &&
                     ((zpt.pt[i].dr_start >> 31) == (drive & 1))) {
                         unsigned int start_cyl = zpt.pt[i].dr_start & 0x7fffffff;
+                        unsigned int start_sector;
+                        drive_info_t *di = &ih->drives[drive];
                         /* Convert from cylinders to sectors kthx */
 
                         DBG("ide_probe_zidefs_parts(ecide%d:%d): Checking p%d (start cyl %d)\n",
@@ -252,10 +288,8 @@ static int      ide_probe_zidefs_parts(ide_host_t *ih, unsigned int drive, u8 *s
                         /* We STOP after the first match -- only one RISCiX section
                          * per physical drive!
                          */
-                        if (!ide_probe_adfs_parts(ih, drive,
-                                                  sector_from_cyl(&ih->drives[drive],
-                                                                  start_cyl),
-                                                  scratch, NULL))
+                        if (sector_from_cyl(di, start_cyl, sector_limit(di), &start_sector) &&
+                            !ide_probe_adfs_parts(ih, drive, start_sector, scratch, NULL))
                                 return 0;
                 }
         }
