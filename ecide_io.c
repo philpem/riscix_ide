@@ -60,14 +60,13 @@ int     ide_wait_nbsy(regs_t regs)
         return -1;
 }
 
-/* Slight variation: wait for !Busy and DRQ, but also
- * check for error.  Fold in the mystical 400ns delay plus
- * "ignore error for first 4 reads".
+/* Wait for BSY clear and the requested DRQ state, checking errors even
+ * after the final data word. Ignore status during the settling reads.
  *
  * Returns -1 on timeout, 0 on success, or contents of error
  * register + status register if ERR/DF bits set in status.
  */
-int     ide_wait_drq(regs_t regs)
+static int ide_wait_data_status(regs_t regs, int drq)
 {
         int timeout = 1000*1000; /* 1000ms */
         unsigned int s;
@@ -81,21 +80,22 @@ int     ide_wait_drq(regs_t regs)
         s = read_reg8(regs, wd_status);
 
         do {
-                /* Look for:
-                 * BSY=0, DRQ=1 (yay, carry on)
-                 * ERR=1 or DF=1 (d'oh, return error)
-                 */
                 s = read_reg8(regs, wd_status);
                 if (!(s & WDCS_BUSY)) {
                         if ((s & WDCS_ERR) || (s & WDCS_DRVFLT))
                                 return (s << 8) | read_reg8(regs, wd_error);
-                        if (s & WDCS_DRQ)
+                        if (!!(s & WDCS_DRQ) == drq)
                                 return 0;
                 }
 
                 DELAYUS(1);
         } while(--timeout > 0);
         return -1;
+}
+
+int     ide_wait_drq(regs_t regs)
+{
+        return ide_wait_data_status(regs, 1);
 }
 
 
@@ -367,8 +367,9 @@ int     ide_read_some(ide_host_t *ih, unsigned int drive,
                                                dest + ((done_sectors + s) * 512));
                         /* Loop and wait for DRQ between each sector! */
                 }
-                if (ide_wait_nbsy(ih->regs)) {
-                        DBG("ide_read_some: Timeout on post-block nBSY\n");
+                r = ide_wait_data_status(ih->regs, 0);
+                if (r) {
+                        DBG("ide_read_some: Command completion failed (%d)\n", r);
                         return 1;
                 }
                 done_sectors += sectors_this_time;
@@ -434,8 +435,9 @@ int     ide_write_some(ide_host_t *ih, unsigned int drive,
                                 ide_write_data8(ih->regs, ih->hi_latch_write,
                                                 src + ((done_sectors + s) * 512));
                 }
-                if (ide_wait_nbsy(ih->regs)) {
-                        DBG("ide_write_some: Timeout on post-block nBSY\n");
+                r = ide_wait_data_status(ih->regs, 0);
+                if (r) {
+                        DBG("ide_write_some: Command completion failed (%d)\n", r);
                         return 1;
                 }
                 done_sectors += sectors_this_time;
